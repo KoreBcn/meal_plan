@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -66,7 +67,8 @@ def categorize_batch(items: list[dict]) -> list[dict]:
         "and low confidence. Other is for clearly identified products that do not fit another "
         "category, not for unknown products. Use Frozen for frozen products, "
         "Cleaning for cleaning supplies, and Vegan Protein for tofu, tempeh, "
-        "seitan and plant-based meat substitutes. Return every index exactly once. "
+        "seitan and plant-based meat substitutes. "
+        f"Return exactly {len(items)} items, with every index exactly once. "
         f"Allowed categories: {', '.join(CATEGORIES)}.\n"
         f"Response schema: {json.dumps(schema)}\n"
         f"Products: {json.dumps([{'index': i, 'name': item['name']} for i, item in enumerate(items)], ensure_ascii=False)}"
@@ -104,8 +106,20 @@ def categorize_batch(items: list[dict]) -> list[dict]:
         if isinstance(content, str):
             content = json.loads(content)
         predictions = content["items"]
-        if not isinstance(predictions, list) or len(predictions) != len(items):
-            raise ValueError("Cloudflare returned the wrong number of items.")
+        if not isinstance(predictions, list):
+            raise ValueError("Cloudflare returned a non-list of items.")
+        if len(predictions) != len(items):
+            message = f"Cloudflare returned {len(predictions)} predictions for {len(items)} items."
+            if len(items) <= 1:
+                raise ValueError(message)
+            print(f"{message} Retrying as smaller batches.", file=sys.stderr)
+            midpoint = len(items) // 2
+            first = categorize_batch(items[:midpoint])
+            second = categorize_batch(items[midpoint:])
+            return first + [
+                {**prediction, "index": prediction["index"] + midpoint}
+                for prediction in second
+            ]
         seen = set()
         for prediction in predictions:
             index = prediction["index"]

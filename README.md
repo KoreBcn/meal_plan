@@ -75,6 +75,8 @@ The [receipt import workflow](./.github/workflows/receipt-import.yml) runs the r
 
 After importing, the workflow sends uncategorized product names to Cloudflare Workers AI (Llama 3.3 70B) for automatic categorization. Full emails, receipt dates and prices are not sent to the model. The model is instructed to categorize only when it estimates at least 90% confidence; uncertain items remain available for manual review in Item Insights. This self-assessed confidence is not a guarantee of accuracy. Existing categories and concurrent manual edits are preserved, and predictions can be edited in Item Insights. Cloudflare's free plan has a daily usage allowance; exceeding it fails the categorization step without undoing the receipt import. Existing duplicate receipt facts are not removed.
 
+If the model returns the wrong number of predictions, categorization retries that batch as smaller batches, which may use additional Cloudflare requests. A mismatch for a single item still fails the step rather than applying incomplete predictions.
+
 Add these repository **Actions secrets** under **Settings → Secrets and variables → Actions**:
 
 - `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET`: the OAuth client ID and secret from the Google Cloud Desktop app credentials.

@@ -53,6 +53,7 @@ class CategorizeReceiptTests(unittest.TestCase):
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
                 payload = json.loads(request.data)
                 self.assertEqual(payload["response_format"]["type"], "json_schema")
+                self.assertIn("Return exactly 2 items", payload["prompt"])
                 self.assertIn("Milk", payload["prompt"])
                 self.assertIn("at least 90% certain", payload["prompt"])
                 self.assertIn("If less than 90% certain, return null", payload["prompt"])
@@ -61,7 +62,6 @@ class CategorizeReceiptTests(unittest.TestCase):
     def test_rejects_malformed_or_incomplete_predictions(self):
         items = [{"name": "Milk"}, {"name": "Bread"}]
         cases = [
-            [{"index": 0, "category": "Dairy", "confidence": "high"}],
             [{"index": 0, "category": "Dairy", "confidence": "high"}] * 2,
             [{"index": 0, "category": "Invented", "confidence": "high"},
              {"index": 1, "category": "Bakery", "confidence": "high"}],
@@ -74,6 +74,61 @@ class CategorizeReceiptTests(unittest.TestCase):
                 with patch.object(categorizer, "urlopen", return_value=response):
                     with self.assertRaisesRegex(RuntimeError, "Invalid Cloudflare"):
                         categorizer.categorize_batch(items)
+
+    def test_incomplete_batch_is_split_and_indices_are_remapped(self):
+        items = [{"name": name} for name in ("Milk", "Bread", "Apple", "Unknown")]
+        responses = [
+            [{"index": 0, "category": "Dairy", "confidence": "high"}],
+            [{"index": 1, "category": "Bakery", "confidence": "high"},
+             {"index": 0, "category": "Dairy", "confidence": "high"}],
+            [{"index": 1, "category": None, "confidence": "low"},
+             {"index": 0, "category": "Fruit", "confidence": "high"}],
+        ]
+        def response(predictions):
+            return io.BytesIO(json.dumps({
+                "success": True, "result": {"response": {"items": predictions}}
+            }).encode())
+
+        with (
+            patch.object(categorizer, "urlopen", side_effect=[response(r) for r in responses]) as urlopen,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            predictions = categorizer.categorize_batch(items)
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([p["index"] for p in predictions], [1, 0, 3, 2])
+        self.assertIn("returned 1 predictions for 4 items", stderr.getvalue())
+
+    def test_incomplete_single_item_response_fails_with_counts(self):
+        response = io.BytesIO(json.dumps({
+            "success": True, "result": {"response": {"items": []}}
+        }).encode())
+        with patch.object(categorizer, "urlopen", return_value=response) as urlopen:
+            with self.assertRaisesRegex(RuntimeError, "returned 0 predictions for 1 item"):
+                categorizer.categorize_batch([{"name": "Milk"}])
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_failed_split_does_not_update_any_items_in_batch(self):
+        items = [
+            {"id": "a", "name": "Milk", "category": None},
+            {"id": "b", "name": "Bread", "category": None},
+        ]
+        def response(predictions):
+            return io.BytesIO(json.dumps({
+                "success": True, "result": {"response": {"items": predictions}}
+            }).encode())
+
+        with (
+            patch.object(categorizer, "urlopen", side_effect=[
+                response([]),
+                response([{"index": 0, "category": "Dairy", "confidence": "high"}]),
+                response([]),
+            ]),
+            patch.object(categorizer, "send_supabase_request") as update,
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "returned 0 predictions for 1 item"):
+                categorizer.categorize_items("url", "key", "token", items)
+        update.assert_not_called()
 
     def test_cloudflare_errors_are_reported(self):
         response = io.BytesIO(json.dumps({
