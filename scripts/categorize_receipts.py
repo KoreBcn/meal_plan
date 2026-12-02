@@ -46,6 +46,8 @@ def categorize_batch(items: list[dict]) -> list[dict]:
         "properties": {
             "items": {
                 "type": "array",
+                "minItems": len(items),
+                "maxItems": len(items),
                 "items": {
                     "type": "object",
                     "properties": {

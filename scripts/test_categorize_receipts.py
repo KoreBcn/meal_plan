@@ -53,6 +53,9 @@ class CategorizeReceiptTests(unittest.TestCase):
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
                 payload = json.loads(request.data)
                 self.assertEqual(payload["response_format"]["type"], "json_schema")
+                item_schema = payload["response_format"]["json_schema"]["properties"]["items"]
+                self.assertEqual(item_schema["minItems"], 2)
+                self.assertEqual(item_schema["maxItems"], 2)
                 self.assertIn("Return exactly 2 items", payload["prompt"])
                 self.assertIn("Milk", payload["prompt"])
                 self.assertIn("at least 90% certain", payload["prompt"])
@@ -95,6 +98,12 @@ class CategorizeReceiptTests(unittest.TestCase):
         ):
             predictions = categorizer.categorize_batch(items)
         self.assertEqual(urlopen.call_count, 3)
+        schemas = [
+            json.loads(call.args[0].data)["response_format"]["json_schema"]["properties"]["items"]
+            for call in urlopen.call_args_list
+        ]
+        self.assertEqual([(schema["minItems"], schema["maxItems"]) for schema in schemas],
+                         [(4, 4), (2, 2), (2, 2)])
         self.assertEqual([p["index"] for p in predictions], [1, 0, 3, 2])
         self.assertIn("returned 1 predictions for 4 items", stderr.getvalue())
 
@@ -106,6 +115,8 @@ class CategorizeReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "returned 0 predictions for 1 item"):
                 categorizer.categorize_batch([{"name": "Milk"}])
         self.assertEqual(urlopen.call_count, 1)
+        schema = json.loads(urlopen.call_args.args[0].data)["response_format"]["json_schema"]["properties"]["items"]
+        self.assertEqual((schema["minItems"], schema["maxItems"]), (1, 1))
 
     def test_failed_split_does_not_update_any_items_in_batch(self):
         items = [
