@@ -20,6 +20,7 @@ create table if not exists public.receipt_item_facts (
   transaction_id text,
   discount numeric(12, 2) check (discount is null or discount >= 0),
   discount_plus numeric(12, 2) check (discount_plus is null or discount_plus >= 0),
+  refund numeric(12, 2) not null default 0 check (refund >= 0),
   created_at timestamptz not null default now()
 );
 
@@ -33,6 +34,10 @@ alter table public.receipt_item_facts
 
 alter table public.receipt_item_facts
   add column if not exists supermarket text;
+
+alter table public.receipt_item_facts
+  add column if not exists refund numeric(12, 2) not null default 0
+  check (refund >= 0);
 
 update public.receipt_item_facts
 set price_per_unit = round(

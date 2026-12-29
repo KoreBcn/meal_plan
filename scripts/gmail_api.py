@@ -113,6 +113,10 @@ class ReceiptHTMLParser(HTMLParser):
                 self._cell.append(normalized)
 
 
+class RefundOnlyReceiptError(ValueError):
+    """A refund cannot be attached to a non-negative receipt line."""
+
+
 def load_supabase_config() -> tuple[str, str]:
     environment_url = os.environ.get("SUPABASE_URL")
     environment_key = os.environ.get("SUPABASE_PUBLISHABLE_KEY")
@@ -297,6 +301,7 @@ def write_receipt_facts(
                 "transaction_id": row.get("transaction_id") or None,
                 "discount": row.get("discount") or None,
                 "discount_plus": row.get("discount_plus") or None,
+                "refund": row.get("refund") or "0.00",
             }
         )
     inserted = send_supabase_request(
@@ -323,18 +328,20 @@ def sync_receipt_fact_metadata(
     source_keys_by_metadata = {}
     source_keys_by_discount = {}
     for fact in facts:
-        metadata = (fact["owner"], fact["supermarket"])
+        metadata = (fact["owner"], fact["supermarket"], fact.get("refund"))
         source_keys_by_metadata.setdefault(metadata, []).append(fact["source_key"])
         if fact.get("discount") or fact.get("discount_plus"):
             discount = (fact["item_id"], fact.get("discount"), fact.get("discount_plus"))
             source_keys_by_discount.setdefault(discount, []).append(fact["source_key"])
 
-    for (owner, supermarket), source_keys in source_keys_by_metadata.items():
+    for (owner, supermarket, refund), source_keys in source_keys_by_metadata.items():
         for offset in range(0, len(source_keys), 100):
             batch = source_keys[offset : offset + 100]
             metadata = {"owner": owner}
             if supermarket:
                 metadata["supermarket"] = supermarket
+            if refund is not None:
+                metadata["refund"] = refund
             send_supabase_request(
                 base_url,
                 publishable_key,
@@ -741,6 +748,26 @@ def parse_purchase_date(
     ).date().isoformat()
 
 
+def attach_receipt_refunds(rows: list[dict]) -> list[dict]:
+    purchases = []
+    refund = Decimal("0")
+    for row in rows:
+        price = Decimal(row["price"])
+        if price < 0:
+            refund -= price
+        else:
+            row["refund"] = ""
+            purchases.append(row)
+    if refund:
+        if not purchases:
+            raise RefundOnlyReceiptError(
+                f"Receipt dated {rows[0]['date']} (line key {rows[0]['source_key']}) "
+                "has refunds but no non-negative item."
+            )
+        purchases[0]["refund"] = f"{refund:.2f}"
+    return purchases
+
+
 def extract_receipt(message: dict) -> list[dict[str, str]]:
     payload = message["payload"]
     headers = {
@@ -790,7 +817,7 @@ def extract_receipt(message: dict) -> list[dict[str, str]]:
         )
         or hashlib.sha256(body_text.encode("utf-8")).hexdigest()
     )
-    return [
+    return attach_receipt_refunds([
         {
             "date": purchase_date,
             "item": item,
@@ -815,7 +842,7 @@ def extract_receipt(message: dict) -> list[dict[str, str]]:
             discount,
             discount_plus,
         ) in enumerate(items)
-    ]
+    ])
 
 
 def extract_eml_receipt(raw_message: bytes) -> list[dict[str, str]]:
@@ -872,7 +899,7 @@ def extract_eml_receipt(raw_message: bytes) -> list[dict[str, str]]:
         or hashlib.sha256(raw_message).hexdigest()
     )
 
-    return [
+    return attach_receipt_refunds([
         {
             "date": purchase_date,
             "item": item,
@@ -897,7 +924,7 @@ def extract_eml_receipt(raw_message: bytes) -> list[dict[str, str]]:
             discount,
             discount_plus,
         ) in enumerate(items)
-    ]
+    ])
 
 
 def iter_attachment_parts(part: dict):
@@ -950,6 +977,8 @@ def read_netto_receipt_history(service) -> tuple[list[dict], int, int]:
             )
             try:
                 rows = extract_eml_receipt(raw_message)
+            except RefundOnlyReceiptError:
+                raise
             except (ValueError, TypeError):
                 unparsed_count += 1
                 continue
@@ -1029,6 +1058,10 @@ def main() -> None:
                     "Refusing to reset receipt facts because the history "
                     "attachments were empty or not all parsed successfully."
                 )
+            send_supabase_request(
+                base_url, publishable_key, access_token, "GET",
+                f"rest/v1/{FACT_TABLE}?select=refund&limit=1",
+            )
             clear_receipt_facts(base_url, publishable_key, access_token)
         inserted_count = write_receipt_facts(
             base_url, publishable_key, access_token, imported_rows

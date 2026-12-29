@@ -423,7 +423,7 @@ async function loadReceiptData(loadId) {
         .order('name')),
       loadAllReceiptRows(() => supabaseClient
         .from('receipt_item_facts')
-        .select('id,purchase_date,item_id,amount,price,price_per_unit,owner,supermarket,transaction_id,discount,discount_plus')
+        .select('id,purchase_date,item_id,amount,price,price_per_unit,owner,supermarket,transaction_id,discount,discount_plus,refund')
         .order('purchase_date'))
     ]);
     if (loadId !== receiptAnalytics.loadId) {
@@ -580,9 +580,9 @@ function renderReceiptKpis() {
     !receiptAnalytics.selectedDate || row.date === receiptAnalytics.selectedDate
   );
   const months = new Set(yearlyRows.map((row) => row.date.slice(0, 7)));
-  const totalSpend = yearlyRows.reduce((sum, row) => sum + Number(row.price), 0);
+  const totalSpend = yearlyRows.reduce((sum, row) => sum + receiptNetSpend(row), 0);
   const totalSavings = yearlyRows.reduce((sum, row) => sum + receiptDiscount(row), 0);
-  const selectedSpend = selectedRows.reduce((sum, row) => sum + Number(row.price), 0);
+  const selectedSpend = selectedRows.reduce((sum, row) => sum + receiptNetSpend(row), 0);
   const selectedSavings = selectedRows.reduce((sum, row) => sum + receiptDiscount(row), 0);
   const period = receiptAnalytics.selectedDate
     ? formatReceiptDate(receiptAnalytics.selectedDate)
@@ -604,7 +604,7 @@ function renderReceiptMonthlySummary(rows) {
   rows.forEach((row) => {
     const month = Number(row.date.slice(5, 7)) - 1;
     if (month >= 0 && month < months.length) {
-      months[month].spend += Number(row.price);
+      months[month].spend += receiptNetSpend(row);
       months[month].dates.add(row.date);
     }
   });
@@ -614,7 +614,7 @@ function renderReceiptMonthlySummary(rows) {
       .format(new Date(2020, month.month, 1))
       .replace(/\.$/, '');
     const shoppingDates = month.dates.size;
-    const height = month.spend
+    const height = month.spend > 0
       ? Math.max(3, Math.round(month.spend / maximum * 100))
       : 0;
     const description = `${name}: ${shoppingDates.toLocaleString()} shopping date${shoppingDates === 1 ? '' : 's'}, ${receiptChartMoney.format(month.spend)} total spend`;
@@ -640,7 +640,7 @@ function renderReceiptCalendar(rows) {
   rows.forEach((row) => {
     if (!byDate.has(row.date)) byDate.set(row.date, { spend: 0, savings: 0, places: new Set() });
     const day = byDate.get(row.date);
-    day.spend += Number(row.price);
+    day.spend += receiptNetSpend(row);
     day.savings += receiptDiscount(row);
     day.places.add(row.supermarket?.trim() || 'Unknown');
   });
@@ -713,7 +713,7 @@ function renderSpendingDetails() {
     <section class="receipt-date-store">
       <h3>${escapeReceiptHtml(name)} · ${escapeReceiptHtml(formatReceiptDate(date))}</h3>
       <div class="receipt-date-totals">
-        <div><span>Price</span><strong>${formatReceiptMoney(items.reduce((sum, row) => sum + Number(row.price), 0))}</strong></div>
+        <div><span>Price</span><strong>${formatReceiptMoney(items.reduce((sum, row) => sum + receiptNetSpend(row), 0))}</strong></div>
         <div><span>Savings</span><strong>${formatReceiptMoney(items.reduce((sum, row) => sum + receiptDiscount(row), 0))}</strong></div>
       </div>
       <table class="receipt-date-table">
@@ -725,7 +725,11 @@ function renderSpendingDetails() {
           const discountRow = discount > 0
             ? `<tr class="receipt-date-discount"><td colspan="2">Discount</td><td>${escapeReceiptHtml(formatReceiptMoney(discount))}</td></tr>`
             : '';
-          return `<tr${discount > 0 ? ' class="receipt-date-discounted-item"' : ''}><td title="${escapeReceiptHtml(row.item)}">${escapeReceiptHtml(row.item)}</td><td title="${escapeReceiptHtml(row.amount)}">${escapeReceiptHtml(row.amount)}</td><td title="${escapeReceiptHtml(price)}">${escapeReceiptHtml(price)}</td></tr>${discountRow}`;
+          const refund = Number(row.refund || 0);
+          const refundRow = refund > 0
+            ? `<tr class="receipt-date-discount"><td colspan="2">Refund</td><td>${escapeReceiptHtml(formatReceiptMoney(refund))}</td></tr>`
+            : '';
+          return `<tr${discount > 0 || refund > 0 ? ' class="receipt-date-discounted-item"' : ''}><td title="${escapeReceiptHtml(row.item)}">${escapeReceiptHtml(row.item)}</td><td title="${escapeReceiptHtml(row.amount)}">${escapeReceiptHtml(row.amount)}</td><td title="${escapeReceiptHtml(price)}">${escapeReceiptHtml(price)}</td></tr>${discountRow}${refundRow}`;
         }).join('')}</tbody>
       </table>
     </section>
@@ -736,6 +740,10 @@ function receiptDiscount(row) {
   return Number(row.discount || 0) + Number(row.discount_plus || 0);
 }
 
+function receiptNetSpend(row) {
+  return Number(row.price) - Number(row.refund || 0);
+}
+
 function renderReceiptSupermarkets(rows) {
   const supermarkets = new Map();
   rows.forEach((row) => {
@@ -744,7 +752,7 @@ function renderReceiptSupermarkets(rows) {
       supermarkets.set(name, { spend: 0, discount: 0 });
     }
     const summary = supermarkets.get(name);
-    summary.spend += Number(row.price);
+    summary.spend += receiptNetSpend(row);
     summary.discount += receiptDiscount(row);
   });
   receiptSupermarketSummary.innerHTML = renderReceiptBars([...supermarkets.entries()].map(([name, summary]) => ({
@@ -754,7 +762,8 @@ function renderReceiptSupermarkets(rows) {
 
 function renderReceiptBars(entries, label) {
   const total = entries.reduce((sum, entry) => sum + entry.spend, 0);
-  const valid = entries.length && total > 0 && !entries.some((entry) => entry.spend < 0);
+  const hasNegative = entries.some((entry) => entry.spend < 0);
+  const valid = entries.length && (total > 0 || hasNegative);
   const kind = label === 'category' ? 'categories' : 'supermarkets';
   const selection = label === 'category' ? receiptAnalytics.insightCategories : receiptAnalytics.insightSupermarkets;
   const missingSelection = selection && (!valid || !entries.some((entry) =>
@@ -779,13 +788,13 @@ function renderReceiptBars(entries, label) {
     right.spend - left.spend || left.name.localeCompare(right.name)
   );
   const shown = sorted.slice(page * pageSize, (page + 1) * pageSize);
-  const max = sorted[0].spend;
+  const max = Math.max(sorted[0].spend, 0);
   const bars = shown.map((entry) => {
     const name = entry.name;
-    const detail = `${name}: ${receiptChartMoney.format(entry.spend)}${entry.discount == null ? '' : `; discounts: ${receiptChartMoney.format(entry.discount)}`} (${Math.round(entry.spend / total * 100)}%)`;
+    const detail = `${name}: ${receiptChartMoney.format(entry.spend)}${entry.discount == null ? '' : `; discounts: ${receiptChartMoney.format(entry.discount)}`}${hasNegative ? '' : ` (${Math.round(entry.spend / total * 100)}%)`}`;
     const values = [entry.name];
     const selectionAttributes = ` data-bar-${kind}="${escapeReceiptHtml(JSON.stringify(values))}" aria-pressed="${JSON.stringify(selection) === JSON.stringify(values)}"`;
-    return `<button type="button" class="receipt-bar" data-bar-detail="${escapeReceiptHtml(detail)}"${selectionAttributes} aria-label="${escapeReceiptHtml(detail)}" title="${escapeReceiptHtml(detail)}"><span class="receipt-bar-fill" style="width: ${entry.spend / max * 100}%"></span><span class="receipt-bar-label">${escapeReceiptHtml(name)}</span><span class="receipt-bar-amount">${receiptChartMoney.format(entry.spend)}</span></button>`;
+    return `<button type="button" class="receipt-bar" data-bar-detail="${escapeReceiptHtml(detail)}"${selectionAttributes} aria-label="${escapeReceiptHtml(detail)}" title="${escapeReceiptHtml(detail)}"><span class="receipt-bar-fill" style="width: ${max > 0 ? Math.max(0, entry.spend) / max * 100 : 0}%"></span><span class="receipt-bar-label">${escapeReceiptHtml(name)}</span><span class="receipt-bar-amount">${receiptChartMoney.format(entry.spend)}</span></button>`;
   }).join('');
   return `
     ${clearSelection}
@@ -812,7 +821,7 @@ function aggregateReceiptItems(rows) {
     }
     const item = items.get(key);
     item.purchases += 1;
-    item.spend += Number(row.price);
+    item.spend += receiptNetSpend(row);
     const amount = parseReceiptAmount(row.amount);
     if (amount) {
       item.amounts.set(amount.unit, (item.amounts.get(amount.unit) || 0) + amount.value);
@@ -863,7 +872,7 @@ function renderTopReceiptItems(rows) {
   const maxSpend = items.reduce((max, item) => Math.max(max, item.spend), 0);
   receiptTopItems.innerHTML = items.length
     ? items.slice(receiptAnalytics.topPage * pageSize, (receiptAnalytics.topPage + 1) * pageSize).map((item) => `
-      <tr class="receipt-top-row" style="--receipt-item-bar: ${maxSpend > 0 ? item.spend / maxSpend * 100 : 0}%">
+      <tr class="receipt-top-row" style="--receipt-item-bar: ${maxSpend > 0 ? Math.max(0, item.spend) / maxSpend * 100 : 0}%">
         <td data-label="Item">
           <button type="button" class="receipt-top-item-button" data-categorize-item="${escapeReceiptHtml(item.itemId)}" aria-label="Edit category for ${escapeReceiptHtml(item.name)}" title="Edit category">
             ${escapeReceiptHtml(item.name)}
@@ -895,7 +904,7 @@ function renderReceiptCategories(rows) {
       categories.set(category, { spend: 0, purchases: 0 });
     }
     const summary = categories.get(category);
-    summary.spend += Number(row.price);
+    summary.spend += receiptNetSpend(row);
     summary.purchases += 1;
   });
   receiptCategorySummary.innerHTML = renderReceiptBars(

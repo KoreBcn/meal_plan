@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -105,6 +106,46 @@ class ReceiptImportTests(unittest.TestCase):
             ],
         )
 
+    def test_negative_lines_become_refunds_without_changing_other_line_keys(self):
+        body = (
+            "<p>2026-10-29</p><table>"
+            "<tr><td>Return</td><td>1 stk</td><td>-12,00</td></tr>"
+            "<tr><td>Milk</td><td>1 stk</td><td>25,00</td></tr>"
+            "<tr><td>Return 2</td><td>1 stk</td><td>-2,50</td></tr>"
+            "<tr><td>Bread</td><td>1 stk</td><td>10,00</td></tr>"
+            "</table>"
+        )
+        message = gmail_message("Receipt from Netto", body)
+        rows = gmail_api.extract_receipt(message)
+        self.assertEqual([(r["item"], r["refund"]) for r in rows],
+                         [("Milk", "14.50"), ("Bread", "")])
+        expected_key = hashlib.sha256(
+            b"<test@example.test>:2026-10-29:1"
+        ).hexdigest()
+        self.assertEqual(rows[0]["source_key"], expected_key)
+        self.assertEqual(rows, gmail_api.extract_receipt(message))
+
+    def test_refund_only_receipt_fails_for_gmail_and_eml(self):
+        html = "<table><tr><td>Return</td><td>1 stk</td><td>-12,00</td></tr></table>"
+        with self.assertRaisesRegex(ValueError, "refund"):
+            gmail_api.extract_receipt(gmail_message("Receipt", html))
+        raw = (
+            b"Subject: Receipt\nDate: Thu, 29 Oct 2026 10:00:00 +0000\n"
+            b"Content-Type: text/html; charset=utf-8\n\n" + html.encode()
+        )
+        with self.assertRaisesRegex(ValueError, "refund"):
+            gmail_api.extract_eml_receipt(raw)
+
+    def test_eml_refund_is_attached_to_positive_line(self):
+        raw = (
+            b"Subject: Receipt\nDate: Thu, 29 Oct 2026 10:00:00 +0000\n"
+            b"Content-Type: text/html; charset=utf-8\n\n"
+            b"<table><tr><td>Milk</td><td>1 stk</td><td>20,00</td></tr>"
+            b"<tr><td>Return</td><td>1 stk</td><td>-3,00</td></tr></table>"
+        )
+        rows = gmail_api.extract_eml_receipt(raw)
+        self.assertEqual([(r["item"], r["refund"]) for r in rows], [("Milk", "3.00")])
+
     def test_eml_fotex_receipt(self):
         raw = (
             b"Subject: Receipt from =?utf-8?q?F=C3=B8tex?=\n"
@@ -143,6 +184,26 @@ class ReceiptImportTests(unittest.TestCase):
             rows, unparsed, _ = gmail_api.read_netto_receipt_history(service)
         self.assertEqual(unparsed, 0)
         self.assertEqual(rows[0]["supermarket"], "Netto")
+
+    def test_refund_only_history_aborts_import(self):
+        service = MagicMock()
+        messages = service.users.return_value.messages.return_value
+        messages.get.return_value.execute.return_value = {
+            "payload": {"parts": [{
+                "filename": "receipt.eml", "mimeType": "message/rfc822",
+                "body": {"attachmentId": "attachment"},
+            }]}
+        }
+        messages.attachments.return_value.get.return_value.execute.return_value = {
+            "data": base64.urlsafe_b64encode(b"receipt").decode("ascii")
+        }
+        with (
+            patch.object(gmail_api, "get_receipt_messages", return_value=[{"id": "history"}]),
+            patch.object(gmail_api, "extract_eml_receipt",
+                         side_effect=gmail_api.RefundOnlyReceiptError("refund")),
+        ):
+            with self.assertRaises(gmail_api.RefundOnlyReceiptError):
+                gmail_api.read_netto_receipt_history(service)
 
     def test_regular_import_skips_history_emails(self):
         html = (
@@ -226,6 +287,45 @@ class ReceiptImportTests(unittest.TestCase):
             request.call_args_list[2].args[5],
             {"item_id": "id", "discount": "7.00", "discount_plus": "1.00"},
         )
+
+    def test_reimport_syncs_refund_even_when_fact_already_exists(self):
+        row = {
+            "source_key": "a", "date": "2026-10-29", "item": "Milk",
+            "amount": "1 stk", "price": "25.00", "owner": "C", "refund": "3.00",
+        }
+        with (
+            patch.object(gmail_api, "ensure_item_dimensions", return_value={"milk": {"id": "id"}}),
+            patch.object(gmail_api, "send_supabase_request", return_value=[]) as request,
+        ):
+            self.assertEqual(gmail_api.write_receipt_facts("url", "key", "token", [row]), 0)
+        self.assertEqual(request.call_args_list[0].args[5][0]["refund"], "3.00")
+        self.assertTrue(any(call.args[5].get("refund") == "3.00"
+                            for call in request.call_args_list[1:]))
+
+    def test_reimport_clears_a_previous_refund(self):
+        row = {
+            "source_key": "a", "date": "2026-10-29", "item": "Milk",
+            "amount": "1 stk", "price": "25.00", "owner": "C",
+        }
+        with (
+            patch.object(gmail_api, "ensure_item_dimensions", return_value={"milk": {"id": "id"}}),
+            patch.object(gmail_api, "send_supabase_request", return_value=[]) as request,
+        ):
+            gmail_api.write_receipt_facts("url", "key", "token", [row])
+        self.assertEqual(request.call_args_list[1].args[5]["refund"], "0.00")
+
+    def test_reset_does_not_clear_facts_when_refund_schema_is_missing(self):
+        with (
+            patch("sys.argv", ["gmail_api.py", "--reset-and-netto-history"]),
+            patch.object(gmail_api, "authenticate_supabase", return_value=("url", "key", "token")),
+            patch.object(gmail_api, "get_gmail_service"),
+            patch.object(gmail_api, "read_netto_receipt_history", return_value=([{"item": "Milk"}], 0, 0)),
+            patch.object(gmail_api, "send_supabase_request", side_effect=RuntimeError("missing refund")),
+            patch.object(gmail_api, "clear_receipt_facts") as clear,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "missing refund"):
+                gmail_api.main()
+        clear.assert_not_called()
 
 
 if __name__ == "__main__":

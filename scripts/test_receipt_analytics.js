@@ -152,6 +152,28 @@ test('spending details load and display supermarkets', async () => {
   assert.ok(unknown.includes(`<span>Savings</span><strong>${money.format(3.5)}</strong>`));
   assert.ok(store.includes(`<tr class="receipt-date-discount"><td colspan="2">Discount</td><td>${money.format(9)}</td></tr>`));
   assert.ok(unknown.includes(`<tr class="receipt-date-discount"><td colspan="2">Discount</td><td>${money.format(3.5)}</td></tr>`));
+  assert.ok(selections.receipt_item_facts.split(',').includes('refund'));
+  vm.runInContext(`
+    receiptAnalytics.rows[0].refund = 30;
+    receiptAnalytics.month = '10';
+    renderSpendingDetails();
+    renderReceiptKpis();
+    renderReceiptCalendar(receiptAnalytics.rows);
+    renderReceiptMonthlySummary(receiptAnalytics.rows);
+    renderReceiptCategories(receiptAnalytics.rows);
+    renderReceiptSupermarkets(receiptAnalytics.rows);
+  `, context);
+  html = elements.get('receipt-date-items').innerHTML;
+  assert.ok(html.includes(`<span>Price</span><strong>${money.format(-5)}</strong>`));
+  assert.ok(html.includes(`<td colspan="2">Refund</td><td>${money.format(30)}</td>`));
+  assert.ok(html.includes(`<span>Savings</span><strong>${money.format(9)}</strong>`));
+  assert.ok(elements.get('receipt-kpis').innerHTML.includes(chartMoney.format(20)));
+  assert.ok(elements.get('receipt-calendar').innerHTML.includes(chartMoney.format(20)));
+  assert.ok(elements.get('receipt-summary').innerHTML.includes(chartMoney.format(45)));
+  assert.ok(elements.get('receipt-category-summary').innerHTML.includes(chartMoney.format(49)));
+  assert.ok(elements.get('receipt-supermarket-summary').innerHTML.includes(chartMoney.format(-1)));
+  assert.equal(vm.runInContext('aggregateReceiptItems(receiptAnalytics.rows)[0].spend', context), 49);
+  vm.runInContext("receiptAnalytics.rows[0].refund = 0; receiptAnalytics.month = ''", context);
   vm.runInContext(`
     receiptAnalytics.rows.push({
       date:'2026-10-29', item:'<Special>', item_id:'milk', category:'Dairy',
@@ -831,7 +853,8 @@ test('bar charts paginate all categories and supermarkets with a consistent scal
   const otherChart = elements.get('receipt-category-summary').innerHTML;
   assert.ok(otherChart.includes(`Other: ${money.format(100)}`));
   vm.runInContext("renderReceiptCategories([{category:'Food',price:10},{category:'Refund',price:-1}])", context);
-  assert.match(elements.get('receipt-category-summary').innerHTML, /No positive category totals/);
+  assert.match(elements.get('receipt-category-summary').innerHTML, /class="receipt-bar-chart"/);
+  assert.match(elements.get('receipt-category-summary').innerHTML, /Refund/);
 });
 
 test('item insights category dialog saves, clears, and reports errors without opening the price trend', async () => {
